@@ -1,0 +1,22 @@
+[package]
+name = "rust_rearend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# MinIO 使用兼容 S3 的 API，SDK 提供对象访问能力。
+aws-sdk-s3 = "1"
+# HTTP 路由、请求处理及 JSON 序列化。
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# PostgreSQL 异步连接池；显式选择 Tokio 和 Rustls。
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+# 异步运行时，以及请求追踪、结构化日志。
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.6", features = ["request-id", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# OpenAPI 生成和内置 Swagger UI 静态资源。
+utoipa = "6"
+utoipa-swagger-ui = { version = "10", default-features = false, features = ["axum", "vendored"] }

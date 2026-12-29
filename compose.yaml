@@ -1,0 +1,19 @@
+services:
+  backend:
+    build: .
+    # 容器内监听所有接口；外部服务连接参数由 Compose 环境变量提供。
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8080
+      RUST_LOG: ${RUST_LOG:-info,tower_http=info}
+      API_DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
+      DATABASE_URL: ${DATABASE_URL:-}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-}
+      MINIO_BUCKET: ${MINIO_BUCKET:-}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
+    ports:
+      # 仅映射到服务器回环地址，由反向代理或 SSH 隧道访问。
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
