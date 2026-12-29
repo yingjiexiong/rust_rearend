@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderName, Request, StatusCode},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Serialize;
 use tokio::time::timeout;
@@ -18,7 +18,7 @@ use tracing::Level;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{auth, error::ApiError, state::AppState};
 
 // 每个外部依赖的检查最多等待 3 秒，避免健康检查长期占用请求。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -106,7 +106,16 @@ async fn method_not_allowed() -> ApiError {
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(health, ready), components(schemas(Health, Readiness)))]
+#[openapi(
+    paths(health, ready, auth::login, auth::me),
+    components(schemas(
+        Health,
+        Readiness,
+        auth::LoginRequest,
+        auth::LoginResponse,
+        auth::CurrentUser
+    ))
+)]
 // 收集上述处理函数和响应结构，生成 OpenAPI 文档。
 struct ApiDoc;
 
@@ -115,7 +124,9 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
     let request_id = HeaderName::from_static("x-request-id");
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
-        .route("/api/v1/ready", get(ready));
+        .route("/api/v1/ready", get(ready))
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/me", get(auth::me));
     // 文档默认关闭；启用时静态资源已打包在程序中。
     if api_docs_enabled {
         router = router
@@ -155,6 +166,8 @@ mod tests {
         let (status, Json(result)) = ready(State(AppState {
             database: None,
             minio: None,
+            jwt_secret: None,
+            password_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         }))
         .await;
 

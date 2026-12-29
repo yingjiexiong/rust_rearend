@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake \
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked
+RUN cargo build --release --locked --bin rust_rearend
 
 # 运行阶段：只复制可执行文件，使用非 root 用户运行。
 FROM debian:bookworm-slim

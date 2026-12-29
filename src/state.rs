@@ -1,6 +1,7 @@
 //! 构造 HTTP 处理函数共享的数据库连接池和 MinIO 客户端。
 
 use std::error::Error;
+use std::sync::Arc;
 
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -14,6 +15,9 @@ pub struct AppState {
     pub database: Option<PgPool>,
     /// 未配置 MinIO 必填参数时为 None。
     pub minio: Option<MinioState>,
+    /// JWT 密钥与密码校验并发限制；不输出密钥到日志。
+    pub jwt_secret: Option<Arc<str>>,
+    pub password_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// MinIO 客户端及其默认操作的 bucket。
@@ -58,6 +62,11 @@ impl AppState {
             }
         });
 
-        Ok(Self { database, minio })
+        Ok(Self {
+            database,
+            minio,
+            jwt_secret: config.jwt_secret.as_deref().map(Arc::from),
+            password_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        })
     }
 }

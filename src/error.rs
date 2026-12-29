@@ -15,6 +15,14 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+
     /// 请求路径不存在时使用。
     pub fn not_found() -> Self {
         Self {

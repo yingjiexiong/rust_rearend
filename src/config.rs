@@ -11,6 +11,8 @@ pub struct Config {
     pub address: SocketAddr,
     /// 是否开放 Swagger UI 和 OpenAPI JSON；默认关闭。
     pub api_docs_enabled: bool,
+    /// 用于签发访问令牌的密钥；未配置时认证接口不可用。
+    pub jwt_secret: Option<String>,
     /// PostgreSQL 连接串；未设置时应用仍可启动，但就绪检查不会通过。
     pub database_url: Option<String>,
     /// MinIO 配置；所有必填项都为空时表示暂不启用。
@@ -83,9 +85,14 @@ impl Config {
         };
 
         // 返回配置本身，不打印 DATABASE_URL 和 MinIO 凭据。
+        let jwt_secret = nonempty("JWT_SECRET");
+        if jwt_secret.as_ref().is_some_and(|secret| secret.len() < 32) {
+            return Err("JWT_SECRET must be at least 32 bytes".into());
+        }
         Ok(Self {
             address,
             api_docs_enabled,
+            jwt_secret,
             database_url: nonempty("DATABASE_URL"),
             minio,
         })
