@@ -1,6 +1,6 @@
 # rust_rearend
 
-Rust 后端工程。当前提供进程和依赖检查、首个管理员初始化、用户名密码登录和当前用户查询；文件业务将在后续接入。
+Rust 后端工程。提供进程和依赖检查、用户登录，以及基于 PostgreSQL 和 MinIO 的文件上传、目录浏览、下载和操作日志。
 
 ## Windows 本地运行
 
@@ -35,7 +35,7 @@ MINIO_SECRET_KEY=开发密钥
 
 MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；region 可省略，默认 `us-east-1`。`/api/v1/ready` 分别执行 PostgreSQL `SELECT 1` 和 MinIO `HeadBucket`，每项超时为 3 秒。两项都成功返回 HTTP 200，否则返回 503 和各项状态；`HeadBucket` 需要相应的 bucket 访问权限。就绪响应不会返回连接串或密钥。
 
-数据库连接采用惰性连接，启动时不会连接数据库；MinIO 客户端也只在检查时访问。`migrations/` 是后续 SQLx 迁移的预留目录，本阶段不会修改数据库。请求日志为 JSON，包含方法、路径、状态和 `x-request-id`，不记录查询字符串或凭据。可以通过 `RUST_LOG` 调整日志级别。
+数据库连接采用惰性连接，启动时不会连接数据库；MinIO 客户端在实际请求时访问。应用启动时不会自动执行 `migrations/` 中的迁移。请求日志为 JSON，包含方法、路径、状态和 `x-request-id`，不记录查询字符串或凭据。可以通过 `RUST_LOG` 调整日志级别。
 
 设置 `API_DOCS_ENABLED=true` 可启用 `/swagger-ui/` 和 `/api/v1/openapi.json`；默认关闭。Swagger UI 的静态资源随程序打包，运行时不需要联网。
 
@@ -53,6 +53,20 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 用户名或密码不正确、用户被禁用时，登录返回相同的 401 错误；认证服务未配置数据库或 JWT 密钥时返回 503。密码使用 Argon2 哈希保存，认证过程不记录密码或令牌。
 
 当前版本尚未实现 refresh token、退出时令牌撤销、用户管理 API、基于 IP 的登录限流或登录审计；请在补齐这些能力并验证权限策略前，不要将登录接口用于公网生产环境。
+
+## 文件接口及 Postman 测试
+
+文件功能需要配置数据库和 MinIO。在确认目标为开发数据库后运行 `cargo run --bin db_migrate -- apply`，应用尚未执行的迁移，包括 `202612290003_file_permissions.sql`；不要修改已经执行的迁移。启动后检查 `/api/v1/ready`，登录获得令牌。以下接口在 Postman 的 Authorization 中选择 Bearer Token 并填写令牌。
+
+1. **浏览目录**：`GET http://127.0.0.1:8080/api/v1/files`。Params 中 `directory` 留空查看根目录，`directory=photos` 查看 `photos/`。`directories` 和 `files` 来自 MinIO，包含本服务部署前已有的对象。每次最多查询 200 项，响应的 `next_continuation_token` 非空时，将它作为下一次请求的 `continuation_token` 参数。对于只获子目录授权的用户，祖先层级只显示授权路径，不提供 S3 分页令牌；这些入口可能指向尚不存在的路径。
+2. **上传**：`POST http://127.0.0.1:8080/api/v1/files`，Params 填 `filename=photo.png` 和 `directory=photos`，Body 选择 **binary** 并选择文件，上传后真实 MinIO key 为 `photos/photo.png`。单文件上限 10 MiB，最多同时处理 4 个上传。客户端不应修改对象 key 用来绕过授权。当前使用 S3 `If-None-Match: *` 条件写，同名对象应返回 409；依赖现有 MinIO 版本及代理正确支持该条件。首次使用前须在隔离测试目录验证，包括并发重复上传，确认现有对象内容不变；未验证前不要用于重要数据。
+3. **下载**：`GET http://127.0.0.1:8080/api/v1/files/download`，Params 中 `key` 填列表返回的完整对象 key，如 `photos/photo.png`。Postman 使用 Send and Download 保存。文件流经后端，不暴露 MinIO 地址和凭据。
+
+管理员角色拥有整个 bucket 的读取和上传权限；普通用户默认无权访问，需由管理员设置目录前缀的读取、上传权限。管理员调用 `PUT /api/v1/file-permissions/<用户UUID>`，JSON 示例 `{"prefix":"photos/2026","can_read":true,"can_write":false}`，表示可读取该目录及子目录；`can_write` 控制上传。两项均为 false 时撤销该前缀授权。空前缀表示整个 bucket。多个授权取并集，授权会立即生效。当前尚无用户管理 API，需用已有用户 UUID；建议先在独立测试用户和目录验证权限。
+
+早期版本保存在 `users/<用户ID>/<文件ID>` 的对象不会自动移动。旧的 `GET /api/v1/files/<文件ID>/download` 保留，但仍要求原文件所有者具备该对象的当前目录读取权限。MinIO 中包含 `.`、`..`、重复斜杠或反斜杠等非常规目录的对象暂不支持按目录浏览。
+
+`file_operation_logs` 尽力记录已认证用户的上传和下载结果；下载成功表示开始发送，不代表客户端完整接收。数据库不可用或请求中途断开时无法保证失败日志落库。上传完成后若数据库日志写入失败，接口返回 503，但对象可能已经保存；不会自动删除对象，需检查 MinIO 后决定如何处理。网络故障导致请求结果不确定时也应先检查对象。
 
 ## Linux Docker Compose
 

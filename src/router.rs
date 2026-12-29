@@ -18,7 +18,7 @@ use tracing::Level;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::{auth, error::ApiError, state::AppState};
+use crate::{auth, error::ApiError, files, object_files, state::AppState};
 
 // 每个外部依赖的检查最多等待 3 秒，避免健康检查长期占用请求。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -107,13 +107,26 @@ async fn method_not_allowed() -> ApiError {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(health, ready, auth::login, auth::me),
+    paths(
+        health,
+        ready,
+        auth::login,
+        auth::me,
+        object_files::upload,
+        object_files::list,
+        object_files::download,
+        object_files::grant,
+        files::download
+    ),
     components(schemas(
         Health,
         Readiness,
         auth::LoginRequest,
         auth::LoginResponse,
-        auth::CurrentUser
+        auth::CurrentUser,
+        object_files::ObjectInfo,
+        object_files::ObjectListing,
+        object_files::GrantRequest
     ))
 )]
 // 收集上述处理函数和响应结构，生成 OpenAPI 文档。
@@ -126,7 +139,17 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/ready", get(ready))
         .route("/api/v1/auth/login", post(auth::login))
-        .route("/api/v1/auth/me", get(auth::me));
+        .route("/api/v1/auth/me", get(auth::me))
+        .route(
+            "/api/v1/files",
+            post(object_files::upload).get(object_files::list),
+        )
+        .route("/api/v1/files/download", get(object_files::download))
+        .route(
+            "/api/v1/file-permissions/{user_id}",
+            axum::routing::put(object_files::grant),
+        )
+        .route("/api/v1/files/{id}/download", get(files::download));
     // 文档默认关闭；启用时静态资源已打包在程序中。
     if api_docs_enabled {
         router = router

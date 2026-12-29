@@ -1,0 +1,498 @@
+//! MinIO 真实对象目录、目录授权与文件访问。
+use std::sync::{Arc, OnceLock};
+
+use aws_sdk_s3::primitives::ByteStream;
+use axum::{
+    Json,
+    body::{Body, to_bytes},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+use tokio::sync::Semaphore;
+use tokio_util::io::ReaderStream;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{auth, error::ApiError, state::AppState};
+
+const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
+static UPLOAD_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    filename: String,
+    #[serde(default)]
+    directory: String,
+}
+#[derive(Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    directory: String,
+    continuation_token: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    key: String,
+}
+#[derive(Deserialize, ToSchema)]
+pub struct GrantRequest {
+    prefix: String,
+    can_read: bool,
+    can_write: bool,
+}
+#[derive(Serialize, ToSchema)]
+pub struct ObjectInfo {
+    key: String,
+    filename: String,
+    size_bytes: i64,
+}
+#[derive(Serialize, ToSchema)]
+pub struct ObjectListing {
+    directory: String,
+    directories: Vec<String>,
+    files: Vec<ObjectInfo>,
+    next_continuation_token: Option<String>,
+}
+
+#[derive(Debug)]
+struct Permission {
+    prefix: String,
+    can_read: bool,
+    can_write: bool,
+}
+struct Access {
+    admin: bool,
+    permissions: Vec<Permission>,
+}
+
+fn api_error(status: StatusCode, code: &'static str, message: &'static str) -> ApiError {
+    ApiError::new(status, code, message)
+}
+fn unavailable() -> ApiError {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "FILE_SERVICE_UNAVAILABLE",
+        "File service is unavailable",
+    )
+}
+fn invalid() -> ApiError {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        "INVALID_FILE_REQUEST",
+        "Invalid file request",
+    )
+}
+fn forbidden() -> ApiError {
+    api_error(StatusCode::FORBIDDEN, "FORBIDDEN", "Permission denied")
+}
+
+// 每个目录以 / 结束，使 photos/ 不会匹配 photos2/。
+fn directory_path(input: &str) -> Result<String, ApiError> {
+    let trimmed = input.trim_matches('/');
+    if trimmed.len() > 500 || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{trimmed}/"))
+}
+fn valid_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+impl Access {
+    fn read(&self, key: &str) -> bool {
+        self.admin
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.can_read && key.starts_with(&p.prefix))
+    }
+    fn write(&self, key: &str) -> bool {
+        self.admin
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.can_write && key.starts_with(&p.prefix))
+    }
+    // 可进入授权目录的祖先目录，但只暴露通向授权目录的子目录名。
+    fn browse(&self, dir: &str) -> bool {
+        self.read(dir)
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.can_read && p.prefix.starts_with(dir))
+    }
+}
+async fn access(pool: &PgPool, user: &auth::CurrentUser) -> Result<Access, ApiError> {
+    let admin = user.roles.iter().any(|role| role == "admin");
+    let permissions = if admin {
+        Vec::new()
+    } else {
+        sqlx::query("SELECT prefix, can_read, can_write FROM file_permissions WHERE user_id = $1")
+            .bind(user.id)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| unavailable())?
+            .into_iter()
+            .map(|row| Permission {
+                prefix: row.get("prefix"),
+                can_read: row.get("can_read"),
+                can_write: row.get("can_write"),
+            })
+            .collect()
+    };
+    Ok(Access { admin, permissions })
+}
+
+// 成功日志必须落库；失败日志在数据库故障时尽力记录。
+/// 旧版文件仍须检查当前目录授权，撤销授权后不能通过旧 ID 绕过检查。
+pub(crate) async fn can_read(
+    pool: &PgPool,
+    user: &auth::CurrentUser,
+    key: &str,
+) -> Result<bool, ApiError> {
+    Ok(access(pool, user).await?.read(key))
+}
+
+async fn audit(
+    pool: &PgPool,
+    user: Uuid,
+    key: Option<&str>,
+    operation: &str,
+    outcome: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,operation,outcome) VALUES ($1,$2,$3,$4,$5)")
+        .bind(Uuid::new_v4()).bind(user).bind(key).bind(operation).bind(outcome).execute(pool).await?;
+    Ok(())
+}
+async fn audit_failure(pool: &PgPool, user: Uuid, key: Option<&str>, operation: &str) {
+    if audit(pool, user, key, operation, "failed").await.is_err() {
+        tracing::warn!(operation, "failed to write file operation log");
+    }
+}
+
+#[utoipa::path(put, path = "/api/v1/file-permissions/{user_id}",
+    params(("Authorization" = String, Header), ("user_id" = Uuid, Path)), request_body = GrantRequest,
+    responses((status = 204, description = "设置或撤销目录授权"), (status = 403, description = "需要管理员权限")))]
+pub async fn grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+    Json(input): Json<GrantRequest>,
+) -> Result<StatusCode, ApiError> {
+    let actor = auth::me(State(state.clone()), headers).await?.0;
+    if !actor.roles.iter().any(|r| r == "admin") {
+        return Err(forbidden());
+    }
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let prefix = directory_path(&input.prefix)?;
+    if !input.can_read && !input.can_write {
+        sqlx::query("DELETE FROM file_permissions WHERE user_id=$1 AND prefix=$2")
+            .bind(user_id)
+            .bind(prefix)
+            .execute(pool)
+            .await
+            .map_err(|_| unavailable())?;
+    } else {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id=$1)")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| unavailable())?;
+        if !exists {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "USER_NOT_FOUND",
+                "User not found",
+            ));
+        }
+        sqlx::query("INSERT INTO file_permissions (user_id,prefix,can_read,can_write) VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,prefix) DO UPDATE SET can_read=EXCLUDED.can_read, can_write=EXCLUDED.can_write")
+            .bind(user_id).bind(prefix).bind(input.can_read).bind(input.can_write).execute(pool).await.map_err(|_| unavailable())?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post, path = "/api/v1/files", params(("Authorization" = String, Header), ("filename" = String, Query), ("directory" = Option<String>, Query)),
+    request_body(content = String, content_type = "application/octet-stream"),
+    responses((status = 201, description = "上传成功", body = ObjectInfo), (status = 409, description = "对象已存在")))]
+pub async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+    request: Request,
+) -> Result<(StatusCode, Json<ObjectInfo>), ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let attempted_key = directory_path(&query.directory).ok().and_then(|directory| {
+        valid_filename(&query.filename).then(|| format!("{directory}{}", query.filename))
+    });
+    let result = upload_inner(&state, pool, &user, &query, request).await;
+    if result.is_err() {
+        audit_failure(pool, user.id, attempted_key.as_deref(), "upload").await;
+    }
+    result.map(|info| (StatusCode::CREATED, Json(info)))
+}
+async fn upload_inner(
+    state: &AppState,
+    pool: &PgPool,
+    user: &auth::CurrentUser,
+    query: &UploadQuery,
+    request: Request,
+) -> Result<ObjectInfo, ApiError> {
+    let directory = directory_path(&query.directory)?;
+    if !valid_filename(&query.filename) {
+        return Err(invalid());
+    }
+    let key = format!("{directory}{}", query.filename);
+    if !access(pool, user).await?.write(&key) {
+        return Err(forbidden());
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let _slot = UPLOAD_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "UPLOAD_BUSY",
+                "Please try again later",
+            )
+        })?;
+    let bytes = to_bytes(request.into_body(), MAX_FILE_SIZE)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "FILE_TOO_LARGE",
+                "File exceeds upload limit or request body is invalid",
+            )
+        })?;
+    let size = bytes.len() as i64;
+    // If-None-Match 是服务端原子条件写；不以先检查再上传代替，避免并发覆盖。
+    minio
+        .client
+        .put_object()
+        .bucket(&minio.bucket)
+        .key(&key)
+        .if_none_match("*")
+        .body(ByteStream::from(bytes))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.raw_response()
+                .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412))
+            {
+                api_error(StatusCode::CONFLICT, "FILE_EXISTS", "File already exists")
+            } else {
+                unavailable()
+            }
+        })?;
+    // 不自动删除对象：其他客户端可能已更改对象；日志故障后结果需由管理员核对。
+    audit(pool, user.id, Some(&key), "upload", "success")
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(ObjectInfo {
+        key,
+        filename: query.filename.clone(),
+        size_bytes: size,
+    })
+}
+
+#[utoipa::path(get, path = "/api/v1/files", params(("Authorization" = String, Header), ("directory" = Option<String>, Query), ("continuation_token" = Option<String>, Query)),
+    responses((status = 200, description = "MinIO 目录内容", body = ObjectListing)))]
+pub async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ObjectListing>, ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let access = access(pool, &user).await?;
+    let directory = directory_path(&query.directory)?;
+    if !access.browse(&directory) {
+        return Err(forbidden());
+    }
+    // 在授权目录的祖先层级只展示授权路径，不能返回包含未授权对象信息的 S3 分页令牌。
+    if !access.read(&directory) {
+        if query.continuation_token.is_some() {
+            return Err(invalid());
+        }
+        let mut directories: Vec<String> = access
+            .permissions
+            .iter()
+            .filter(|p| p.can_read)
+            .filter_map(|p| p.prefix.strip_prefix(&directory))
+            .filter_map(|rest| rest.split('/').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        directories.sort();
+        directories.dedup();
+        return Ok(Json(ObjectListing {
+            directory,
+            directories,
+            files: Vec::new(),
+            next_continuation_token: None,
+        }));
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let output = minio
+        .client
+        .list_objects_v2()
+        .bucket(&minio.bucket)
+        .prefix(&directory)
+        .delimiter("/")
+        .max_keys(200)
+        .set_continuation_token(query.continuation_token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let directories = output
+        .common_prefixes()
+        .iter()
+        .filter_map(|item| item.prefix())
+        .filter(|prefix| access.browse(prefix))
+        .filter_map(|prefix| prefix.strip_prefix(&directory))
+        .map(|name| name.trim_end_matches('/').to_string())
+        .collect();
+    let files = output
+        .contents()
+        .iter()
+        .filter_map(|item| {
+            let key = item.key()?;
+            if key == directory || !access.read(key) {
+                return None;
+            }
+            Some(ObjectInfo {
+                key: key.to_string(),
+                filename: key.strip_prefix(&directory)?.to_string(),
+                size_bytes: item.size().unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok(Json(ObjectListing {
+        directory,
+        directories,
+        files,
+        next_continuation_token: output.next_continuation_token().map(str::to_owned),
+    }))
+}
+
+#[utoipa::path(get, path = "/api/v1/files/download", params(("Authorization" = String, Header), ("key" = String, Query)),
+    responses((status = 200, description = "文件二进制流", content_type = "application/octet-stream")))]
+pub async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+) -> Result<Response, ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let result = download_inner(&state, pool, &user, &query.key).await;
+    if result.is_err() {
+        audit_failure(pool, user.id, Some(&query.key), "download").await;
+    }
+    result
+}
+async fn download_inner(
+    state: &AppState,
+    pool: &PgPool,
+    user: &auth::CurrentUser,
+    key: &str,
+) -> Result<Response, ApiError> {
+    if key.is_empty() || key.len() > 1024 || key.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    if !access(pool, user).await?.read(key) {
+        return Err(forbidden());
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let object = minio
+        .client
+        .get_object()
+        .bucket(&minio.bucket)
+        .key(key)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) {
+                api_error(StatusCode::NOT_FOUND, "FILE_NOT_FOUND", "File not found")
+            } else {
+                unavailable()
+            }
+        })?;
+    audit(pool, user.id, Some(key), "download", "success")
+        .await
+        .map_err(|_| unavailable())?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_DISPOSITION, "attachment")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(ReaderStream::new(
+            object.body.into_async_read(),
+        )))
+        .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permissions_respect_boundaries_and_ancestor_browsing() {
+        let a = Access {
+            admin: false,
+            permissions: vec![Permission {
+                prefix: "photos/2026/".into(),
+                can_read: true,
+                can_write: false,
+            }],
+        };
+        assert!(a.browse(""));
+        assert!(a.browse("photos/"));
+        assert!(a.browse("photos/2026/"));
+        assert!(!a.browse("photos/2025/"));
+        assert!(!a.read("photos/private.txt"));
+        assert!(a.read("photos/2026/a.png"));
+        assert!(!a.read("photos/20260/a.png"));
+        assert!(!a.write("photos/2026/a.png"));
+    }
+    #[test]
+    fn valid_paths_and_separate_write() {
+        assert_eq!(
+            directory_path("/照片/2026/").ok().as_deref(),
+            Some("照片/2026/")
+        );
+        for p in ["a/../b", "a//b", "a\\b", "a/./b"] {
+            assert!(directory_path(p).is_err());
+        }
+        assert!(valid_filename("照片.png"));
+        assert!(!valid_filename("../x"));
+        let a = Access {
+            admin: false,
+            permissions: vec![Permission {
+                prefix: "write/".into(),
+                can_read: false,
+                can_write: true,
+            }],
+        };
+        assert!(a.write("write/x"));
+        assert!(!a.read("write/x"));
+        assert!(!a.browse("write/"));
+    }
+}

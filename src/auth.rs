@@ -40,10 +40,10 @@ pub struct LoginResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct CurrentUser {
-    id: Uuid,
+    pub(crate) id: Uuid,
     username: String,
     nickname: Option<String>,
-    roles: Vec<String>,
+    pub(crate) roles: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
