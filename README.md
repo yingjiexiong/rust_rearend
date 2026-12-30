@@ -62,6 +62,10 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 2. **上传**：`POST http://127.0.0.1:8080/api/v1/files`，Params 填 `filename=photo.png` 和 `directory=photos`，Body 选择 **binary** 并选择文件，上传后真实 MinIO key 为 `photos/photo.png`。单文件上限 10 MiB，最多同时处理 4 个上传。客户端不应修改对象 key 用来绕过授权。当前使用 S3 `If-None-Match: *` 条件写，同名对象应返回 409；依赖现有 MinIO 版本及代理正确支持该条件。首次使用前须在隔离测试目录验证，包括并发重复上传，确认现有对象内容不变；未验证前不要用于重要数据。
 3. **下载**：`GET http://127.0.0.1:8080/api/v1/files/download`，Params 中 `key` 填列表返回的完整对象 key，如 `photos/photo.png`。Postman 使用 Send and Download 保存。文件流经后端，不暴露 MinIO 地址和凭据。
 
+**创建空目录**：先应用 `202612290006_create_directory.sql` 迁移，再用有目录上传权限的用户调用 `POST /api/v1/directories`，JSON 示例 `{"directory":"photos/2026"}`。成功返回 201 及以 `/` 结尾的目录路径；目录标记或目录下已有对象时返回 `409 DIRECTORY_EXISTS`。根目录已存在，不能创建。目录使用 MinIO 的空对象标记；多级父目录由对象前缀自动呈现。登录后以 `operation=create_dir` 查询创建日志。若返回 `DIRECTORY_RESULT_UNKNOWN`，应先查看目录是否已经出现，再决定是否重试。
+
+通过本后端创建目录、上传、移动或删除时，涉及的上级目录也会加锁，减少创建目录与写入文件的竞态；同一上级目录的并发修改可能返回 `409 FILE_BUSY`。该保护不适用于直接访问 MinIO 的客户端或数据库连接中断。条件写入也依赖 MinIO 正确支持 `If-None-Match: *`，请先用独立测试目录验证。
+
 管理员角色拥有整个 bucket 的读取、上传和删除权限；普通用户默认无权访问，需由管理员设置目录前缀的权限。管理员调用 `PUT /api/v1/file-permissions/<用户UUID>`，JSON 示例 `{"prefix":"photos/2026","can_read":true,"can_write":false,"can_delete":false}`。三个权限分别控制读取、上传和删除；全部设为 false 撤销该前缀授权。旧客户端省略 `can_delete` 时保留已有删除权限，新授权默认为 false。空前缀表示整个 bucket，多个授权取并集。当前尚无用户管理 API，需用已有用户 UUID。
 
 **删除文件**：应用 `202612290004_file_delete.sql` 后，以管理员或已授权用户调用 `DELETE /api/v1/files`，Body 选择 JSON 并填写 `{"key":"test/delete-me.txt","confirm":true}`。客户端应在确认前展示完整 key；仅删除指定对象，不递归删除目录。成功返回 204；S3 删除不存在的对象也可能返回成功。请只用独立临时文件测试。删除后能否恢复取决于 MinIO 的版本控制和备份配置，本服务没有回收站。删除请求前会记录 `pending`，MinIO 接受后更新为 `success`；网络错误或结果日志写入失败时可能仍显示 `pending`，需检查对象状态。网络异常时接口返回 `DELETE_RESULT_UNKNOWN`，不应盲目重试。
@@ -85,7 +89,7 @@ Postman 的 Authorization 选择 Bearer Token，Params 可按需填写：
 | 参数 | 含义 | 示例 |
 | --- | --- | --- |
 | `username` | 精确匹配用户名 | `admin` |
-| `operation` | 操作类型 | `upload`、`download`、`delete` 或 `move` |
+| `operation` | 操作类型 | `upload`、`download`、`delete`、`move` 或 `create_dir` |
 | `outcome` | 操作结果 | `pending`、`success` 或 `failed` |
 | `start` | 开始时间，包含该时刻 | `2026-01-01T00:00:00Z` |
 | `end` | 结束时间，不包含该时刻 | `2026-02-01T00:00:00Z` |

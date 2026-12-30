@@ -28,6 +28,20 @@ struct ObjectLocks {
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
+// 为对象及其每层父目录加锁，使本后端创建目录与向该目录上传等操作互斥。
+fn mutation_lock_keys<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut result = Vec::new();
+    for &key in keys {
+        for (index, _) in key.match_indices('/') {
+            result.push(&key[..=index]);
+        }
+        result.push(key);
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
 // 所有后端实例对同一个 bucket/key 使用相同的 PostgreSQL 事务锁。
 // 非阻塞获取可避免锁等待占满连接池；按路径排序避免交叉移动时互相等待。
 async fn lock_objects(pool: &PgPool, bucket: &str, keys: &[&str]) -> Result<ObjectLocks, ApiError> {
@@ -43,9 +57,7 @@ async fn lock_objects(pool: &PgPool, bucket: &str, keys: &[&str]) -> Result<Obje
             )
         })?;
     let mut tx = pool.begin().await.map_err(|_| unavailable())?;
-    let mut ordered = keys.to_vec();
-    ordered.sort_unstable();
-    ordered.dedup();
+    let ordered = mutation_lock_keys(keys);
     for key in ordered {
         // 长度前缀区分 bucket/key 的组合；使用固定种子的哈希映射到 advisory lock。
         let lock_name = format!("file-object:{}:{}:{}", bucket.len(), bucket, key);
@@ -243,6 +255,106 @@ async fn audit_failure(pool: &PgPool, user: Uuid, key: Option<&str>, operation: 
     if audit(pool, user, key, operation, "failed").await.is_err() {
         tracing::warn!(operation, "failed to write file operation log");
     }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateDirectoryRequest {
+    /// 相对 bucket 根目录的目录路径，支持中文和多级目录。
+    directory: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DirectoryResult {
+    directory: String,
+}
+
+#[utoipa::path(post, path = "/api/v1/directories",
+    params(("Authorization" = String, Header, description = "Bearer 访问令牌")),
+    request_body = CreateDirectoryRequest,
+    responses((status = 201, description = "目录标记创建成功", body = DirectoryResult),
+              (status = 400, description = "路径无效"), (status = 403, description = "无写入权限"),
+              (status = 409, description = "目录已存在或文件操作繁忙"),
+              (status = 503, description = "存储或数据库不可用")))]
+pub async fn create_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateDirectoryRequest>,
+) -> Result<(StatusCode, Json<DirectoryResult>), ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let directory = directory_path(&input.directory)?;
+    // bucket 根目录始终存在；不能创建根目录，也不能把它当作对象标记。
+    if directory.is_empty() {
+        return Err(invalid());
+    }
+    if !access(pool, &user).await?.write(&directory) {
+        audit_failure(pool, user.id, Some(&directory), "create_dir").await;
+        return Err(forbidden());
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let _locks = match lock_objects(pool, &minio.bucket, &[&directory]).await {
+        Ok(locks) => locks,
+        Err(err) => {
+            audit_failure(pool, user.id, Some(&directory), "create_dir").await;
+            return Err(err);
+        }
+    };
+    let log_id = Uuid::new_v4();
+    // 写入 pending 后才操作 MinIO，发生未知结果时保留这条日志。
+    sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,operation,outcome) VALUES ($1,$2,$3,'create_dir','pending')")
+        .bind(log_id).bind(user.id).bind(&directory).execute(pool).await.map_err(|_| unavailable())?;
+    let existing = minio
+        .client
+        .list_objects_v2()
+        .bucket(&minio.bucket)
+        .prefix(&directory)
+        .max_keys(1)
+        .send()
+        .await;
+    match existing {
+        Ok(result) if !result.contents().is_empty() => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "DIRECTORY_EXISTS",
+                "Directory already exists",
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    }
+    // 空标记以 / 结尾；条件写避免同名标记被覆盖。
+    let result = minio
+        .client
+        .put_object()
+        .bucket(&minio.bucket)
+        .key(&directory)
+        .if_none_match("*")
+        .body(ByteStream::from_static(b""))
+        .send()
+        .await;
+    if let Err(e) = result {
+        if e.raw_response()
+            .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412))
+        {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "DIRECTORY_EXISTS",
+                "Directory already exists",
+            ));
+        }
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DIRECTORY_RESULT_UNKNOWN",
+            "Check the directory before retrying",
+        ));
+    }
+    finish_move_log(pool, log_id, "success").await;
+    Ok((StatusCode::CREATED, Json(DirectoryResult { directory })))
 }
 
 #[utoipa::path(put, path = "/api/v1/file-permissions/{user_id}",
@@ -514,8 +626,8 @@ pub async fn move_object(
 
 async fn finish_move_log(pool: &PgPool, id: Uuid, outcome: &str) {
     if sqlx::query("UPDATE file_operation_logs SET outcome=$2 WHERE id=$1")
-        .bind(outcome)
         .bind(id)
+        .bind(outcome)
         .execute(pool)
         .await
         .is_err()
@@ -827,6 +939,17 @@ async fn download_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mutation_locks_cover_parent_directories() {
+        assert_eq!(
+            mutation_lock_keys(&["photos/2026/a.jpg"]),
+            vec!["photos/", "photos/2026/", "photos/2026/a.jpg"]
+        );
+        assert_eq!(
+            mutation_lock_keys(&["photos/2026/", "photos/2026/b.jpg"]),
+            vec!["photos/", "photos/2026/", "photos/2026/b.jpg"]
+        );
+    }
     #[test]
     fn permissions_respect_boundaries_and_ancestor_browsing() {
         let a = Access {

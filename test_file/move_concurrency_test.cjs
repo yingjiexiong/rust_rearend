@@ -40,7 +40,9 @@ async function main() {
   for (let i = 0; i < 8; i++) {
     const a = `${prefix}/${i}-a.txt`, b = `${prefix}/${i}-b.txt`, dest = `${prefix}/${i}-destination.txt`;
     const contentA = `round-${i}-source-A`, contentB = `round-${i}-source-B`;
-    await Promise.all([upload(a, contentA), upload(b, contentB)]);
+    // 同一父目录的写入会互斥，测试准备阶段顺序上传。
+    await upload(a, contentA);
+    await upload(b, contentB);
     const results = await Promise.all([move(a, dest), move(b, dest)]);
     const [destination, sourceA, sourceB] = await Promise.all([get(dest), get(a), get(b)]);
     const winner = results.findIndex(r => r.status === 204);
