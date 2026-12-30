@@ -64,6 +64,10 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 
 **创建空目录**：先应用 `202612290006_create_directory.sql` 迁移，再用有目录上传权限的用户调用 `POST /api/v1/directories`，JSON 示例 `{"directory":"photos/2026"}`。成功返回 201 及以 `/` 结尾的目录路径；目录标记或目录下已有对象时返回 `409 DIRECTORY_EXISTS`。根目录已存在，不能创建。目录使用 MinIO 的空对象标记；多级父目录由对象前缀自动呈现。登录后以 `operation=create_dir` 查询创建日志。若返回 `DIRECTORY_RESULT_UNKNOWN`，应先查看目录是否已经出现，再决定是否重试。
 
+**删除空目录**：先应用 `202612290007_delete_empty_directory.sql`，再用管理员或有目录删除权限的用户调用 `DELETE /api/v1/directories`，JSON 示例 `{"directory":"photos/2026","confirm":true}`。后端检查目录前缀，只删除零字节的目录标记，不递归删除任何文件或子目录。成功返回 204，目录下有其他对象返回 `409 DIRECTORY_NOT_EMPTY`，目录不存在返回 `404 DIRECTORY_NOT_FOUND`，没有确认或指定根目录返回 400。以 `operation=delete_dir` 查询日志；若返回 `DIRECTORY_DELETE_UNKNOWN`，先查看目录再决定是否重试。只由子对象形成、没有独立标记的目录无法作为空目录删除：移走最后一个对象后它会自然消失。
+
+删除前的空目录检查和标记删除不是 MinIO 跨对象事务。同一数据库的本后端操作使用目录锁，但直接操作 MinIO 的客户端不受约束，数据库连接中断时也有竞态。若其他客户端同时写入目录，该目录可能在删除标记后仍然存在；接口不会递归删除文件。条件删除的执行取决于 MinIO 部署，请先用独立测试目录验证。
+
 通过本后端创建目录、上传、移动或删除时，涉及的上级目录也会加锁，减少创建目录与写入文件的竞态；同一上级目录的并发修改可能返回 `409 FILE_BUSY`。该保护不适用于直接访问 MinIO 的客户端或数据库连接中断。条件写入也依赖 MinIO 正确支持 `If-None-Match: *`，请先用独立测试目录验证。
 
 管理员角色拥有整个 bucket 的读取、上传和删除权限；普通用户默认无权访问，需由管理员设置目录前缀的权限。管理员调用 `PUT /api/v1/file-permissions/<用户UUID>`，JSON 示例 `{"prefix":"photos/2026","can_read":true,"can_write":false,"can_delete":false}`。三个权限分别控制读取、上传和删除；全部设为 false 撤销该前缀授权。旧客户端省略 `can_delete` 时保留已有删除权限，新授权默认为 false。空前缀表示整个 bucket，多个授权取并集。当前尚无用户管理 API，需用已有用户 UUID。
@@ -89,7 +93,7 @@ Postman 的 Authorization 选择 Bearer Token，Params 可按需填写：
 | 参数 | 含义 | 示例 |
 | --- | --- | --- |
 | `username` | 精确匹配用户名 | `admin` |
-| `operation` | 操作类型 | `upload`、`download`、`delete`、`move` 或 `create_dir` |
+| `operation` | 操作类型 | `upload`、`download`、`delete`、`move`、`create_dir` 或 `delete_dir` |
 | `outcome` | 操作结果 | `pending`、`success` 或 `failed` |
 | `start` | 开始时间，包含该时刻 | `2026-01-01T00:00:00Z` |
 | `end` | 结束时间，不包含该时刻 | `2026-02-01T00:00:00Z` |

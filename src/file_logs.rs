@@ -68,10 +68,12 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
         .username
         .as_ref()
         .is_some_and(|v| v.is_empty() || v.len() > 64)
-        || query
-            .operation
-            .as_deref()
-            .is_some_and(|v| !matches!(v, "upload" | "download" | "delete" | "move" | "create_dir"))
+        || query.operation.as_deref().is_some_and(|v| {
+            !matches!(
+                v,
+                "upload" | "download" | "delete" | "move" | "create_dir" | "delete_dir"
+            )
+        })
         || query
             .outcome
             .as_deref()
@@ -96,7 +98,7 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
     params(
         ("Authorization" = String, Header, description = "Bearer 访问令牌"),
         ("username" = Option<String>, Query, description = "精确用户名"),
-        ("operation" = Option<String>, Query, description = "upload、download、delete、move 或 create_dir"),
+        ("operation" = Option<String>, Query, description = "upload、download、delete、move、create_dir 或 delete_dir"),
         ("outcome" = Option<String>, Query, description = "pending、success 或 failed"),
         ("start" = Option<String>, Query, description = "开始时间（含），RFC 3339"),
         ("end" = Option<String>, Query, description = "结束时间（不含），RFC 3339"),

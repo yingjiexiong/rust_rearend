@@ -268,6 +268,160 @@ pub struct DirectoryResult {
     directory: String,
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct DeleteDirectoryRequest {
+    directory: String,
+    /// 需要客户端明确确认删除。
+    confirm: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryContents {
+    Missing,
+    EmptyMarker,
+    NonEmpty,
+}
+
+// 前缀查询只需两项：目录标记之外只要有任一对象，就不能删除。
+fn classify_directory<'a>(
+    directory: &str,
+    keys: impl Iterator<Item = &'a str>,
+    truncated: bool,
+) -> DirectoryContents {
+    let mut marker = false;
+    for key in keys {
+        if key == directory {
+            marker = true;
+        } else {
+            return DirectoryContents::NonEmpty;
+        }
+    }
+    if truncated {
+        DirectoryContents::NonEmpty
+    } else if marker {
+        DirectoryContents::EmptyMarker
+    } else {
+        DirectoryContents::Missing
+    }
+}
+
+#[utoipa::path(delete, path = "/api/v1/directories",
+    params(("Authorization" = String, Header, description = "Bearer 访问令牌")),
+    request_body = DeleteDirectoryRequest,
+    responses((status = 204, description = "空目录标记删除成功"), (status = 400, description = "路径无效或未确认"),
+              (status = 403, description = "无删除权限"), (status = 404, description = "目录不存在"),
+              (status = 409, description = "目录非空或文件操作繁忙"), (status = 503, description = "存储或数据库不可用")))]
+pub async fn delete_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<DeleteDirectoryRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let directory = directory_path(&input.directory)?;
+    if directory.is_empty() || !input.confirm {
+        return Err(invalid());
+    }
+    if !access(pool, &user).await?.delete(&directory) {
+        audit_failure(pool, user.id, Some(&directory), "delete_dir").await;
+        return Err(forbidden());
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let _locks = match lock_objects(pool, &minio.bucket, &[&directory]).await {
+        Ok(locks) => locks,
+        Err(err) => {
+            audit_failure(pool, user.id, Some(&directory), "delete_dir").await;
+            return Err(err);
+        }
+    };
+    let log_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,operation,outcome) VALUES ($1,$2,$3,'delete_dir','pending')")
+        .bind(log_id).bind(user.id).bind(&directory).execute(pool).await.map_err(|_| unavailable())?;
+    let listing = match minio
+        .client
+        .list_objects_v2()
+        .bucket(&minio.bucket)
+        .prefix(&directory)
+        .max_keys(2)
+        .send()
+        .await
+    {
+        Ok(value) => value,
+        Err(_) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    };
+    // 对异常返回的缺失 key 保守拒绝，不能把未知对象当成空目录。
+    if listing
+        .contents()
+        .iter()
+        .any(|object| object.key().is_none())
+    {
+        finish_move_log(pool, log_id, "failed").await;
+        return Err(unavailable());
+    }
+    match classify_directory(
+        &directory,
+        listing.contents().iter().filter_map(|object| object.key()),
+        listing.is_truncated().unwrap_or(true),
+    ) {
+        DirectoryContents::Missing => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "DIRECTORY_NOT_FOUND",
+                "Directory not found",
+            ));
+        }
+        DirectoryContents::NonEmpty => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "DIRECTORY_NOT_EMPTY",
+                "Directory is not empty",
+            ));
+        }
+        DirectoryContents::EmptyMarker => {}
+    }
+    let marker = &listing.contents()[0];
+    // 不删除以 / 结尾但实际包含数据的对象；缺少 ETag 时同样保守拒绝。
+    if marker.size() != Some(0) {
+        finish_move_log(pool, log_id, "failed").await;
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "DIRECTORY_MARKER_NOT_EMPTY",
+            "Directory marker contains data or size is unavailable",
+        ));
+    }
+    let etag = match marker.e_tag() {
+        Some(value) if !value.is_empty() => value,
+        _ => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    };
+    // 条件删除只针对标记，不删除其余文件；网络出错时结果不确定。
+    if minio
+        .client
+        .delete_object()
+        .bucket(&minio.bucket)
+        .key(&directory)
+        .if_match(etag)
+        .send()
+        .await
+        .is_err()
+    {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DIRECTORY_DELETE_UNKNOWN",
+            "Check the directory before retrying",
+        ));
+    }
+    finish_move_log(pool, log_id, "success").await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[utoipa::path(post, path = "/api/v1/directories",
     params(("Authorization" = String, Header, description = "Bearer 访问令牌")),
     request_body = CreateDirectoryRequest,
@@ -939,6 +1093,29 @@ async fn download_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_directory_requires_only_its_own_marker() {
+        assert_eq!(
+            classify_directory("a/", ["a/"].into_iter(), false),
+            DirectoryContents::EmptyMarker
+        );
+        assert_eq!(
+            classify_directory("a/", std::iter::empty(), false),
+            DirectoryContents::Missing
+        );
+        assert_eq!(
+            classify_directory("a/", ["a/", "a/file"].into_iter(), false),
+            DirectoryContents::NonEmpty
+        );
+        assert_eq!(
+            classify_directory("a/", ["a/sub/"].into_iter(), false),
+            DirectoryContents::NonEmpty
+        );
+        assert_eq!(
+            classify_directory("a/", ["a/"].into_iter(), true),
+            DirectoryContents::NonEmpty
+        );
+    }
     #[test]
     fn mutation_locks_cover_parent_directories() {
         assert_eq!(
