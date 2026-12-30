@@ -4,6 +4,7 @@
 mod auth;
 mod config;
 mod error;
+mod file_logs;
 mod files;
 mod object_files;
 mod router;
