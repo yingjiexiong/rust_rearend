@@ -258,6 +258,211 @@ pub struct DeleteRequest {
     confirm: bool,
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct MoveRequest {
+    source_key: String,
+    destination_key: String,
+    confirm: bool,
+}
+
+// 对象 key 是完整路径；禁止空文件名和目录标记，保留大小写和空格。
+fn valid_move_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.contains("//")
+        || key.len() > 1024
+        || key.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let (directory, filename) = key.rsplit_once('/').unwrap_or(("", key));
+    valid_filename(filename)
+        && directory_path(directory).ok().is_some_and(|normalized| {
+            if directory.is_empty() {
+                normalized.is_empty()
+            } else {
+                normalized == format!("{directory}/")
+            }
+        })
+}
+
+#[utoipa::path(post, path = "/api/v1/files/move", params(("Authorization" = String, Header)), request_body = MoveRequest,
+    responses((status = 204, description = "移动完成"), (status = 409, description = "目标冲突或源对象改变"),
+    (status = 503, description = "结果不确定，请检查源和目标")))]
+pub async fn move_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<MoveRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    if !input.confirm
+        || !valid_move_key(&input.source_key)
+        || !valid_move_key(&input.destination_key)
+        || input.source_key == input.destination_key
+    {
+        return Err(invalid());
+    }
+    let log_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,destination_key,operation,outcome) VALUES ($1,$2,$3,$4,'move','pending')")
+        .bind(log_id).bind(user.id).bind(&input.source_key).bind(&input.destination_key)
+        .execute(pool).await.map_err(|_| unavailable())?;
+    let rights = access(pool, &user).await?;
+    if !rights.read(&input.source_key)
+        || !rights.delete(&input.source_key)
+        || !rights.write(&input.destination_key)
+    {
+        finish_move_log(pool, log_id, "failed").await;
+        return Err(forbidden());
+    }
+    // 旧版 ID 下载依赖数据库中的固定 key；暂不移动这些对象，避免留下失效记录。
+    let legacy: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM files WHERE object_key=$1)")
+            .bind(&input.source_key)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| unavailable())?;
+    if legacy {
+        finish_move_log(pool, log_id, "failed").await;
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "LEGACY_MOVE_UNSUPPORTED",
+            "Legacy file cannot be moved yet",
+        ));
+    }
+    let minio = match state.minio.as_ref() {
+        Some(minio) => minio,
+        None => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    };
+    // 读取源 ETag 并将其同时用于条件复制和条件删除；源文件变化时应停止。
+    let source = match minio
+        .client
+        .head_object()
+        .bucket(&minio.bucket)
+        .key(&input.source_key)
+        .send()
+        .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(
+                if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) {
+                    api_error(
+                        StatusCode::NOT_FOUND,
+                        "FILE_NOT_FOUND",
+                        "Source file not found",
+                    )
+                } else {
+                    unavailable()
+                },
+            );
+        }
+    };
+    let etag = match source.e_tag() {
+        Some(value) if !value.is_empty() => value,
+        _ => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    };
+    // 先排除已存在的目标；并发写入仍由条件复制保证，不能依赖此预检。
+    match minio
+        .client
+        .head_object()
+        .bucket(&minio.bucket)
+        .key(&input.destination_key)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "MOVE_CONFLICT",
+                "Destination exists or source changed",
+            ));
+        }
+        Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {}
+        Err(_) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(unavailable());
+        }
+    }
+    let encoded_key = input
+        .source_key
+        .split('/')
+        .map(|segment| {
+            percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC)
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let encoded_source = format!("{}/{}", minio.bucket, encoded_key);
+    let copy = minio
+        .client
+        .copy_object()
+        .bucket(&minio.bucket)
+        .key(&input.destination_key)
+        .copy_source(encoded_source)
+        .copy_source_if_match(etag)
+        .if_none_match("*")
+        .send()
+        .await;
+    if let Err(e) = copy {
+        if e.raw_response()
+            .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412))
+        {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "MOVE_CONFLICT",
+                "Destination exists or source changed",
+            ));
+        }
+        // 复制请求可能已完成但响应丢失；保持 pending，不删除源文件。
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MOVE_RESULT_UNKNOWN",
+            "Check both source and destination before retrying",
+        ));
+    }
+    // 只有复制成功后才尝试删除源对象，且删除前检查其 ETag。
+    if minio
+        .client
+        .delete_object()
+        .bucket(&minio.bucket)
+        .key(&input.source_key)
+        .if_match(etag)
+        .send()
+        .await
+        .is_err()
+    {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MOVE_INCOMPLETE",
+            "Destination copied; check both objects before retrying",
+        ));
+    }
+    finish_move_log(pool, log_id, "success").await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn finish_move_log(pool: &PgPool, id: Uuid, outcome: &str) {
+    if sqlx::query("UPDATE file_operation_logs SET outcome=$2 WHERE id=$1")
+        .bind(outcome)
+        .bind(id)
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        tracing::error!("failed to update move audit record");
+    }
+}
+
 #[utoipa::path(delete, path = "/api/v1/files", params(("Authorization" = String, Header)), request_body = DeleteRequest,
     responses((status = 204, description = "删除请求已由 MinIO 接受"), (status = 400, description = "参数不合法或未确认"), (status = 403, description = "没有删除权限")))]
 pub async fn delete(
@@ -616,5 +821,13 @@ mod tests {
             permissions: vec![],
         };
         assert!(admin.delete("any/file"));
+    }
+    #[test]
+    fn move_keys_reject_ambiguous_paths() {
+        assert!(valid_move_key("照片/2026/a.png"));
+        assert!(valid_move_key("root.txt"));
+        for key in ["", "/a", "a/", "a//b", "a/../b", "a\\b", "a/./b"] {
+            assert!(!valid_move_key(key));
+        }
     }
 }

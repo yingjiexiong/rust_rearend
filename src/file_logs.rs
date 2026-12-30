@@ -34,6 +34,7 @@ pub struct LogEntry {
     username: String,
     file_id: Option<Uuid>,
     object_key: Option<String>,
+    destination_key: Option<String>,
     operation: String,
     outcome: String,
     created_at: String,
@@ -70,7 +71,7 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
         || query
             .operation
             .as_deref()
-            .is_some_and(|v| !matches!(v, "upload" | "download" | "delete"))
+            .is_some_and(|v| !matches!(v, "upload" | "download" | "delete" | "move"))
         || query
             .outcome
             .as_deref()
@@ -95,7 +96,7 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
     params(
         ("Authorization" = String, Header, description = "Bearer 访问令牌"),
         ("username" = Option<String>, Query, description = "精确用户名"),
-        ("operation" = Option<String>, Query, description = "upload、download 或 delete"),
+        ("operation" = Option<String>, Query, description = "upload、download、delete 或 move"),
         ("outcome" = Option<String>, Query, description = "pending、success 或 failed"),
         ("start" = Option<String>, Query, description = "开始时间（含），RFC 3339"),
         ("end" = Option<String>, Query, description = "结束时间（不含），RFC 3339"),
@@ -125,7 +126,7 @@ pub async fn list(
     // 旧日志可能只保存 file_id；仍有对应元数据时从 files 表补充对象 key。
     let rows = sqlx::query(
         r#"SELECT l.id, l.user_id, u.username, l.file_id,
-                  COALESCE(l.object_key, f.object_key) AS object_key,
+                  COALESCE(l.object_key, f.object_key) AS object_key, l.destination_key,
                   l.operation, l.outcome,
                   to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
            FROM file_operation_logs l
@@ -157,6 +158,7 @@ pub async fn list(
             username: row.get("username"),
             file_id: row.get("file_id"),
             object_key: row.get("object_key"),
+            destination_key: row.get("destination_key"),
             operation: row.get("operation"),
             outcome: row.get("outcome"),
             created_at: row.get("created_at"),

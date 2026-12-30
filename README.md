@@ -66,6 +66,10 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 
 **删除文件**：应用 `202612290004_file_delete.sql` 后，以管理员或已授权用户调用 `DELETE /api/v1/files`，Body 选择 JSON 并填写 `{"key":"test/delete-me.txt","confirm":true}`。客户端应在确认前展示完整 key；仅删除指定对象，不递归删除目录。成功返回 204；S3 删除不存在的对象也可能返回成功。请只用独立临时文件测试。删除后能否恢复取决于 MinIO 的版本控制和备份配置，本服务没有回收站。删除请求前会记录 `pending`，MinIO 接受后更新为 `success`；网络错误或结果日志写入失败时可能仍显示 `pending`，需检查对象状态。网络异常时接口返回 `DELETE_RESULT_UNKNOWN`，不应盲目重试。
 
+**重命名和移动**：应用 `202612290005_file_move.sql` 后，调用 `POST /api/v1/files/move`，JSON 示例 `{"source_key":"test/old.txt","destination_key":"test/new.txt","confirm":true}`。源文件需要读取和删除权限，目标目录需要上传权限；两个路径必须不同。后端先按源 ETag 条件复制，并要求目标不存在；复制成功后按源 ETag 条件删除源对象。日志的 `operation=move`，`object_key` 是源路径，`destination_key` 是目标路径。原路径已由其他进程修改或目标已存在时，预期返回 409；部分服务端条件失败无法区分具体原因。旧版按 ID 管理的文件暂不支持移动，以免破坏已有下载链接。`MOVE_RESULT_UNKNOWN` 或 `MOVE_INCOMPLETE` 表示必须检查两个路径；后端不自动删除目标，也不会自动回滚。日志 `pending` 可能表示操作中断或日志更新失败。
+
+重要：安全性依赖 MinIO 及中间代理正确执行 CopyObject 的目标 `If-None-Match: *` 和源 `CopySourceIfMatch`，以及 DeleteObject 的 `If-Match`；目前尚未针对现有部署验证。上线前必须使用独立测试目录和不重要的文件验证目标冲突不覆盖、源变化时不删除，并检查条件删除是否被执行。成功移动才返回 204；不支持或忽略条件的服务端不适合使用此接口。并发访问、网络故障及 ETag 无法区分内容相同但元数据不同的更新，不能提供跨对象事务；谨慎处理重要文件并保留备份。
+
 早期版本保存在 `users/<用户ID>/<文件ID>` 的对象不会自动移动。旧的 `GET /api/v1/files/<文件ID>/download` 保留，但仍要求原文件所有者具备该对象的当前目录读取权限。MinIO 中包含 `.`、`..`、重复斜杠或反斜杠等非常规目录的对象暂不支持按目录浏览。
 
 `file_operation_logs` 尽力记录已认证用户的上传和下载结果；下载成功表示开始发送，不代表客户端完整接收。数据库不可用或请求中途断开时无法保证失败日志落库。上传完成后若数据库日志写入失败，接口返回 503，但对象可能已经保存；不会自动删除对象，需检查 MinIO 后决定如何处理。网络故障导致请求结果不确定时也应先检查对象。
@@ -79,7 +83,7 @@ Postman 的 Authorization 选择 Bearer Token，Params 可按需填写：
 | 参数 | 含义 | 示例 |
 | --- | --- | --- |
 | `username` | 精确匹配用户名 | `admin` |
-| `operation` | 操作类型 | `upload`、`download` 或 `delete` |
+| `operation` | 操作类型 | `upload`、`download`、`delete` 或 `move` |
 | `outcome` | 操作结果 | `pending`、`success` 或 `failed` |
 | `start` | 开始时间，包含该时刻 | `2026-01-01T00:00:00Z` |
 | `end` | 结束时间，不包含该时刻 | `2026-02-01T00:00:00Z` |

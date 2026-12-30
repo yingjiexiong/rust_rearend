@@ -2047,6 +2047,7 @@ dependencies = [
  "aws-sdk-s3",
  "axum",
  "jsonwebtoken",
+ "percent-encoding",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
