@@ -64,6 +64,17 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 
 联调可运行 `node test_file/login_rate_test.cjs`：脚本先使用本地忽略的 `test_file/login.txt` 登录管理员，再用随机不存在的用户名依次尝试 6 次，预期为 5 次 401 和 1 次 429，并检查审计。测试会消耗当前来源的登录额度，可能影响同一来源的其他用户一分钟；若来源已经有限流记录，需等窗口过去再测试。只在隔离开发环境运行。
 
+## 管理员用户管理
+
+管理员可通过以下接口管理普通用户；这些接口需要 Bearer 管理员令牌，创建接口只赋予 `user` 角色，不能通过这里把用户提升为管理员：
+
+- `POST /api/v1/admin/users`：创建用户，Body 为 `{"username":"user1","password":"至少12位密码","nickname":"昵称"}`，成功返回 201。
+- `GET /api/v1/admin/users?status=active&limit=20&offset=0`：查询用户列表，返回角色和状态，不返回密码哈希。
+- `PATCH /api/v1/admin/users/<用户UUID>/status`：启用或禁用用户，Body 为 `{"status":"active"}` 或 `{"status":"disabled"}`；不能禁用当前管理员自身。
+- `POST /api/v1/admin/users/<用户UUID>/password`：重置密码，Body 为 `{"password":"至少12位新密码"}`。
+
+这些操作写入 `admin_user_operation_logs`，不记录密码。创建用户后，再使用已有的 `PUT /api/v1/file-permissions/<用户UUID>` 为其授予目录读取、上传或删除权限。用户管理迁移为 `202612290009_admin_user_audit.sql`。
+
 ## 文件接口及 Postman 测试
 
 文件功能需要配置数据库和 MinIO。在确认目标为开发数据库后运行 `cargo run --bin db_migrate -- apply`，应用尚未执行的迁移，包括 `202612290003_file_permissions.sql`；不要修改已经执行的迁移。启动后检查 `/api/v1/ready`，登录获得令牌。以下接口在 Postman 的 Authorization 中选择 Bearer Token 并填写令牌。

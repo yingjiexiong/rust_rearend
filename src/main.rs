@@ -1,6 +1,7 @@
 //! 程序入口：初始化日志和依赖，启动 HTTP 服务，并处理退出信号。
 
 // 每个 mod 对应 src 目录下的同名 Rust 文件。
+mod admin_users;
 mod auth;
 mod config;
 mod error;
