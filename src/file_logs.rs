@@ -70,11 +70,11 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
         || query
             .operation
             .as_deref()
-            .is_some_and(|v| !matches!(v, "upload" | "download"))
+            .is_some_and(|v| !matches!(v, "upload" | "download" | "delete"))
         || query
             .outcome
             .as_deref()
-            .is_some_and(|v| !matches!(v, "success" | "failed"))
+            .is_some_and(|v| !matches!(v, "pending" | "success" | "failed"))
     {
         return Err(invalid_query());
     }
@@ -95,8 +95,8 @@ fn validate(query: &LogQuery) -> Result<(u32, u32), ApiError> {
     params(
         ("Authorization" = String, Header, description = "Bearer 访问令牌"),
         ("username" = Option<String>, Query, description = "精确用户名"),
-        ("operation" = Option<String>, Query, description = "upload 或 download"),
-        ("outcome" = Option<String>, Query, description = "success 或 failed"),
+        ("operation" = Option<String>, Query, description = "upload、download 或 delete"),
+        ("outcome" = Option<String>, Query, description = "pending、success 或 failed"),
         ("start" = Option<String>, Query, description = "开始时间（含），RFC 3339"),
         ("end" = Option<String>, Query, description = "结束时间（不含），RFC 3339"),
         ("limit" = Option<u32>, Query, description = "每页 1-100，默认 20"),
@@ -193,7 +193,7 @@ mod tests {
     fn rejects_invalid_filters_ranges_and_pages() {
         for query in [
             LogQuery {
-                operation: Some("delete".into()),
+                operation: Some("rename".into()),
                 ..Default::default()
             },
             LogQuery {

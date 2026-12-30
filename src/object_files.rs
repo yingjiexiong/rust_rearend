@@ -42,6 +42,8 @@ pub struct GrantRequest {
     prefix: String,
     can_read: bool,
     can_write: bool,
+    #[serde(default)]
+    can_delete: Option<bool>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct ObjectInfo {
@@ -62,6 +64,7 @@ struct Permission {
     prefix: String,
     can_read: bool,
     can_write: bool,
+    can_delete: bool,
 }
 struct Access {
     admin: bool,
@@ -129,6 +132,13 @@ impl Access {
                 .iter()
                 .any(|p| p.can_write && key.starts_with(&p.prefix))
     }
+    fn delete(&self, key: &str) -> bool {
+        self.admin
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.can_delete && key.starts_with(&p.prefix))
+    }
     // 可进入授权目录的祖先目录，但只暴露通向授权目录的子目录名。
     fn browse(&self, dir: &str) -> bool {
         self.read(dir)
@@ -143,7 +153,7 @@ async fn access(pool: &PgPool, user: &auth::CurrentUser) -> Result<Access, ApiEr
     let permissions = if admin {
         Vec::new()
     } else {
-        sqlx::query("SELECT prefix, can_read, can_write FROM file_permissions WHERE user_id = $1")
+        sqlx::query("SELECT prefix, can_read, can_write, can_delete FROM file_permissions WHERE user_id = $1")
             .bind(user.id)
             .fetch_all(pool)
             .await
@@ -153,6 +163,7 @@ async fn access(pool: &PgPool, user: &auth::CurrentUser) -> Result<Access, ApiEr
                 prefix: row.get("prefix"),
                 can_read: row.get("can_read"),
                 can_write: row.get("can_write"),
+                can_delete: row.get("can_delete"),
             })
             .collect()
     };
@@ -201,7 +212,20 @@ pub async fn grant(
     }
     let pool = state.database.as_ref().ok_or_else(unavailable)?;
     let prefix = directory_path(&input.prefix)?;
-    if !input.can_read && !input.can_write {
+    // 兼容旧客户端：未提供 can_delete 时保留已有值，新授权默认为 false。
+    let can_delete = match input.can_delete {
+        Some(value) => value,
+        None => sqlx::query_scalar::<_, bool>(
+            "SELECT can_delete FROM file_permissions WHERE user_id=$1 AND prefix=$2",
+        )
+        .bind(user_id)
+        .bind(&prefix)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| unavailable())?
+        .unwrap_or(false),
+    };
+    if !input.can_read && !input.can_write && !can_delete {
         sqlx::query("DELETE FROM file_permissions WHERE user_id=$1 AND prefix=$2")
             .bind(user_id)
             .bind(prefix)
@@ -221,10 +245,86 @@ pub async fn grant(
                 "User not found",
             ));
         }
-        sqlx::query("INSERT INTO file_permissions (user_id,prefix,can_read,can_write) VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,prefix) DO UPDATE SET can_read=EXCLUDED.can_read, can_write=EXCLUDED.can_write")
-            .bind(user_id).bind(prefix).bind(input.can_read).bind(input.can_write).execute(pool).await.map_err(|_| unavailable())?;
+        sqlx::query("INSERT INTO file_permissions (user_id,prefix,can_read,can_write,can_delete) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (user_id,prefix) DO UPDATE SET can_read=EXCLUDED.can_read, can_write=EXCLUDED.can_write, can_delete=EXCLUDED.can_delete")
+            .bind(user_id).bind(prefix).bind(input.can_read).bind(input.can_write).bind(can_delete).execute(pool).await.map_err(|_| unavailable())?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DeleteRequest {
+    key: String,
+    /// 客户端必须明确确认删除；界面应在提交前展示完整对象路径。
+    confirm: bool,
+}
+
+#[utoipa::path(delete, path = "/api/v1/files", params(("Authorization" = String, Header)), request_body = DeleteRequest,
+    responses((status = 204, description = "删除请求已由 MinIO 接受"), (status = 400, description = "参数不合法或未确认"), (status = 403, description = "没有删除权限")))]
+pub async fn delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<DeleteRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::me(State(state.clone()), headers).await?.0;
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let result = delete_inner(&state, pool, &user, &input).await;
+    result
+}
+
+async fn delete_inner(
+    state: &AppState,
+    pool: &PgPool,
+    user: &auth::CurrentUser,
+    input: &DeleteRequest,
+) -> Result<StatusCode, ApiError> {
+    let key = &input.key;
+    if !input.confirm
+        || key.is_empty()
+        || key.len() > 1024
+        || key.ends_with('/')
+        || key.chars().any(char::is_control)
+    {
+        audit_failure(pool, user.id, Some(key), "delete").await;
+        return Err(invalid());
+    }
+    if !access(pool, user).await?.delete(key) {
+        audit_failure(pool, user.id, Some(key), "delete").await;
+        return Err(forbidden());
+    }
+    let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    // 先写入尝试记录；无法审计时不发起删除。
+    let log_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,operation,outcome) VALUES ($1,$2,$3,'delete','pending')")
+        .bind(log_id).bind(user.id).bind(key).execute(pool).await.map_err(|_| unavailable())?;
+    match minio
+        .client
+        .delete_object()
+        .bucket(&minio.bucket)
+        .key(key)
+        .send()
+        .await
+    {
+        Ok(_) => {
+            // MinIO 已接受请求，即使日志写入失败也不能告诉客户端删除失败。
+            if sqlx::query("UPDATE file_operation_logs SET outcome='success' WHERE id=$1")
+                .bind(log_id)
+                .execute(pool)
+                .await
+                .is_err()
+            {
+                tracing::error!("delete succeeded but final audit record failed");
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(_) => {
+            // 网络故障时服务端可能已经删除，返回状态未知，避免宣称一定失败。
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DELETE_RESULT_UNKNOWN",
+                "Delete result is unknown; check the object before retrying",
+            ))
+        }
+    }
 }
 
 #[utoipa::path(post, path = "/api/v1/files", params(("Authorization" = String, Header), ("filename" = String, Query), ("directory" = Option<String>, Query)),
@@ -461,6 +561,7 @@ mod tests {
                 prefix: "photos/2026/".into(),
                 can_read: true,
                 can_write: false,
+                can_delete: false,
             }],
         };
         assert!(a.browse(""));
@@ -471,6 +572,7 @@ mod tests {
         assert!(a.read("photos/2026/a.png"));
         assert!(!a.read("photos/20260/a.png"));
         assert!(!a.write("photos/2026/a.png"));
+        assert!(!a.delete("photos/2026/a.png"));
     }
     #[test]
     fn valid_paths_and_separate_write() {
@@ -489,10 +591,30 @@ mod tests {
                 prefix: "write/".into(),
                 can_read: false,
                 can_write: true,
+                can_delete: false,
             }],
         };
         assert!(a.write("write/x"));
         assert!(!a.read("write/x"));
         assert!(!a.browse("write/"));
+    }
+    #[test]
+    fn delete_requires_its_own_prefix_permission() {
+        let a = Access {
+            admin: false,
+            permissions: vec![Permission {
+                prefix: "photos/".into(),
+                can_read: false,
+                can_write: true,
+                can_delete: true,
+            }],
+        };
+        assert!(a.delete("photos/a.png"));
+        assert!(!a.delete("photos2/a.png"));
+        let admin = Access {
+            admin: true,
+            permissions: vec![],
+        };
+        assert!(admin.delete("any/file"));
     }
 }

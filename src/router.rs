@@ -116,6 +116,7 @@ async fn method_not_allowed() -> ApiError {
         object_files::upload,
         object_files::list,
         object_files::download,
+        object_files::delete,
         object_files::grant,
         files::download
     ),
@@ -129,7 +130,8 @@ async fn method_not_allowed() -> ApiError {
         file_logs::LogPage,
         object_files::ObjectInfo,
         object_files::ObjectListing,
-        object_files::GrantRequest
+        object_files::GrantRequest,
+        object_files::DeleteRequest
     ))
 )]
 // 收集上述处理函数和响应结构，生成 OpenAPI 文档。
@@ -146,7 +148,9 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route("/api/v1/file-operation-logs", get(file_logs::list))
         .route(
             "/api/v1/files",
-            post(object_files::upload).get(object_files::list),
+            post(object_files::upload)
+                .get(object_files::list)
+                .delete(object_files::delete),
         )
         .route("/api/v1/files/download", get(object_files::download))
         .route(

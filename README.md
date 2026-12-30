@@ -62,7 +62,9 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 2. **上传**：`POST http://127.0.0.1:8080/api/v1/files`，Params 填 `filename=photo.png` 和 `directory=photos`，Body 选择 **binary** 并选择文件，上传后真实 MinIO key 为 `photos/photo.png`。单文件上限 10 MiB，最多同时处理 4 个上传。客户端不应修改对象 key 用来绕过授权。当前使用 S3 `If-None-Match: *` 条件写，同名对象应返回 409；依赖现有 MinIO 版本及代理正确支持该条件。首次使用前须在隔离测试目录验证，包括并发重复上传，确认现有对象内容不变；未验证前不要用于重要数据。
 3. **下载**：`GET http://127.0.0.1:8080/api/v1/files/download`，Params 中 `key` 填列表返回的完整对象 key，如 `photos/photo.png`。Postman 使用 Send and Download 保存。文件流经后端，不暴露 MinIO 地址和凭据。
 
-管理员角色拥有整个 bucket 的读取和上传权限；普通用户默认无权访问，需由管理员设置目录前缀的读取、上传权限。管理员调用 `PUT /api/v1/file-permissions/<用户UUID>`，JSON 示例 `{"prefix":"photos/2026","can_read":true,"can_write":false}`，表示可读取该目录及子目录；`can_write` 控制上传。两项均为 false 时撤销该前缀授权。空前缀表示整个 bucket。多个授权取并集，授权会立即生效。当前尚无用户管理 API，需用已有用户 UUID；建议先在独立测试用户和目录验证权限。
+管理员角色拥有整个 bucket 的读取、上传和删除权限；普通用户默认无权访问，需由管理员设置目录前缀的权限。管理员调用 `PUT /api/v1/file-permissions/<用户UUID>`，JSON 示例 `{"prefix":"photos/2026","can_read":true,"can_write":false,"can_delete":false}`。三个权限分别控制读取、上传和删除；全部设为 false 撤销该前缀授权。旧客户端省略 `can_delete` 时保留已有删除权限，新授权默认为 false。空前缀表示整个 bucket，多个授权取并集。当前尚无用户管理 API，需用已有用户 UUID。
+
+**删除文件**：应用 `202612290004_file_delete.sql` 后，以管理员或已授权用户调用 `DELETE /api/v1/files`，Body 选择 JSON 并填写 `{"key":"test/delete-me.txt","confirm":true}`。客户端应在确认前展示完整 key；仅删除指定对象，不递归删除目录。成功返回 204；S3 删除不存在的对象也可能返回成功。请只用独立临时文件测试。删除后能否恢复取决于 MinIO 的版本控制和备份配置，本服务没有回收站。删除请求前会记录 `pending`，MinIO 接受后更新为 `success`；网络错误或结果日志写入失败时可能仍显示 `pending`，需检查对象状态。网络异常时接口返回 `DELETE_RESULT_UNKNOWN`，不应盲目重试。
 
 早期版本保存在 `users/<用户ID>/<文件ID>` 的对象不会自动移动。旧的 `GET /api/v1/files/<文件ID>/download` 保留，但仍要求原文件所有者具备该对象的当前目录读取权限。MinIO 中包含 `.`、`..`、重复斜杠或反斜杠等非常规目录的对象暂不支持按目录浏览。
 
@@ -77,8 +79,8 @@ Postman 的 Authorization 选择 Bearer Token，Params 可按需填写：
 | 参数 | 含义 | 示例 |
 | --- | --- | --- |
 | `username` | 精确匹配用户名 | `admin` |
-| `operation` | 操作类型 | `upload` 或 `download` |
-| `outcome` | 操作结果 | `success` 或 `failed` |
+| `operation` | 操作类型 | `upload`、`download` 或 `delete` |
+| `outcome` | 操作结果 | `pending`、`success` 或 `failed` |
 | `start` | 开始时间，包含该时刻 | `2026-01-01T00:00:00Z` |
 | `end` | 结束时间，不包含该时刻 | `2026-02-01T00:00:00Z` |
 | `limit` | 每页条数，1–100，默认 20 | `20` |
