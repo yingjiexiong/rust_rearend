@@ -20,6 +20,54 @@ use crate::{auth, error::ApiError, state::AppState};
 
 const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
 static UPLOAD_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+// 每个进程最多保留两个锁连接，避免占满数据库连接池、阻塞业务日志。
+static MUTATION_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+struct ObjectLocks {
+    _transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+// 所有后端实例对同一个 bucket/key 使用相同的 PostgreSQL 事务锁。
+// 非阻塞获取可避免锁等待占满连接池；按路径排序避免交叉移动时互相等待。
+async fn lock_objects(pool: &PgPool, bucket: &str, keys: &[&str]) -> Result<ObjectLocks, ApiError> {
+    let slot = MUTATION_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            api_error(
+                StatusCode::CONFLICT,
+                "FILE_BUSY",
+                "File operation is busy; retry later",
+            )
+        })?;
+    let mut tx = pool.begin().await.map_err(|_| unavailable())?;
+    let mut ordered = keys.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for key in ordered {
+        // 长度前缀区分 bucket/key 的组合；使用固定种子的哈希映射到 advisory lock。
+        let lock_name = format!("file-object:{}:{}:{}", bucket.len(), bucket, key);
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))")
+                .bind(lock_name)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| unavailable())?;
+        if !locked {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "FILE_BUSY",
+                "File operation is busy; retry later",
+            ));
+        }
+    }
+    Ok(ObjectLocks {
+        _transaction: tx,
+        _slot: slot,
+    })
+}
 
 #[derive(Deserialize)]
 pub struct UploadQuery {
@@ -337,6 +385,19 @@ pub async fn move_object(
             return Err(unavailable());
         }
     };
+    let _locks = match lock_objects(
+        pool,
+        &minio.bucket,
+        &[&input.source_key, &input.destination_key],
+    )
+    .await
+    {
+        Ok(locks) => locks,
+        Err(err) => {
+            finish_move_log(pool, log_id, "failed").await;
+            return Err(err);
+        }
+    };
     // 读取源 ETag 并将其同时用于条件复制和条件删除；源文件变化时应停止。
     let source = match minio
         .client
@@ -497,6 +558,13 @@ async fn delete_inner(
         return Err(forbidden());
     }
     let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let _locks = match lock_objects(pool, &minio.bucket, &[key]).await {
+        Ok(locks) => locks,
+        Err(err) => {
+            audit_failure(pool, user.id, Some(key), "delete").await;
+            return Err(err);
+        }
+    };
     // 先写入尝试记录；无法审计时不发起删除。
     let log_id = Uuid::new_v4();
     sqlx::query("INSERT INTO file_operation_logs (id,user_id,object_key,operation,outcome) VALUES ($1,$2,$3,'delete','pending')")
@@ -568,6 +636,7 @@ async fn upload_inner(
         return Err(forbidden());
     }
     let minio = state.minio.as_ref().ok_or_else(unavailable)?;
+    let _locks = lock_objects(pool, &minio.bucket, &[&key]).await?;
     let _slot = UPLOAD_SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(4)))
         .clone()
