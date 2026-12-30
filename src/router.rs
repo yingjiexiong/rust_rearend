@@ -18,7 +18,7 @@ use tracing::Level;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::{auth, error::ApiError, file_logs, files, object_files, state::AppState};
+use crate::{auth, error::ApiError, file_logs, files, login_guard, object_files, state::AppState};
 
 // 每个外部依赖的检查最多等待 3 秒，避免健康检查长期占用请求。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,6 +112,7 @@ async fn method_not_allowed() -> ApiError {
         ready,
         auth::login,
         auth::me,
+        login_guard::list,
         file_logs::list,
         object_files::upload,
         object_files::list,
@@ -129,6 +130,8 @@ async fn method_not_allowed() -> ApiError {
         auth::LoginRequest,
         auth::LoginResponse,
         auth::CurrentUser,
+        login_guard::LoginAuditEntry,
+        login_guard::LoginAuditPage,
         file_logs::LogEntry,
         file_logs::LogPage,
         object_files::ObjectInfo,
@@ -152,6 +155,7 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route("/api/v1/ready", get(ready))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/auth/login-logs", get(login_guard::list))
         .route("/api/v1/file-operation-logs", get(file_logs::list))
         .route(
             "/api/v1/files",

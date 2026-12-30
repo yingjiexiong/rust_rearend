@@ -1,6 +1,7 @@
 //! 用户登录及当前用户查询；密码只用于验证，不写入日志。
 
 use std::{
+    net::SocketAddr,
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +12,7 @@ use argon2::{
 };
 use axum::{
     Json,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode},
 };
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -20,7 +21,7 @@ use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{error::ApiError, login_guard, state::AppState};
 
 const ACCESS_TOKEN_SECONDS: u64 = 15 * 60;
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
@@ -100,71 +101,109 @@ fn verify_password(password: &str, stored_hash: Option<&str>) -> bool {
 #[utoipa::path(post, path = "/api/v1/auth/login", request_body = LoginRequest, responses(
     (status = 200, description = "登录成功", body = LoginResponse),
     (status = 401, description = "用户名或密码无效"),
+    (status = 429, description = "登录请求过于频繁"),
     (status = 503, description = "认证服务未配置或不可用")
 ))]
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let pool = state.database.as_ref().ok_or_else(unavailable)?;
     let secret = state.jwt_secret.as_ref().ok_or_else(unavailable)?;
-    if input.username.len() > 64 || input.password.len() > 128 {
-        return Err(unauthorized());
-    }
-    // 限制昂贵密码验证的并发数量，避免阻塞异步运行时。
-    let permit = state
-        .password_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "BUSY",
-                "Please try again later",
-            )
-        })?;
-    let row = sqlx::query("SELECT id, password_hash, status FROM users WHERE username = $1")
-        .bind(&input.username)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| unavailable())?;
-    let user = row.map(|row| {
-        (
-            row.get::<Uuid, _>("id"),
-            row.get::<String, _>("password_hash"),
-            row.get::<String, _>("status"),
-        )
-    });
-    let hash = user.as_ref().map(|(_, hash, _)| hash.clone());
-    let verified = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        verify_password(&input.password, hash.as_deref())
-    })
-    .await
-    .map_err(|_| internal_error())?;
-    let (id, _, _) = user
-        .filter(|(_, _, status)| verified && status == "active")
-        .ok_or_else(unauthorized)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| internal_error())?
-        .as_secs();
-    let claims = Claims {
-        sub: id,
-        iat: now,
-        exp: now + ACCESS_TOKEN_SECONDS,
-    };
-    let token = encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+    // 只使用 TCP 对端地址，不采信客户端可以伪造的转发头。
+    let attempt = login_guard::begin_attempt(
+        pool,
+        peer.ip(),
+        login_guard::audit_username(&input.username),
     )
-    .map_err(|_| internal_error())?;
-    Ok(Json(LoginResponse {
-        access_token: token,
-        token_type: "Bearer",
-        expires_in: ACCESS_TOKEN_SECONDS,
-    }))
+    .await?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "LOGIN_RATE_LIMITED",
+            "Too many login attempts; try again later",
+        )
+    })?;
+    let result: Result<Option<LoginResponse>, ApiError> = async {
+        if input.username.len() > 64 || input.password.len() > 128 {
+            return Ok(None);
+        }
+        // 限制昂贵密码验证的并发数量，避免阻塞异步运行时。
+        let permit = state
+            .password_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "BUSY",
+                    "Please try again later",
+                )
+            })?;
+        let row = sqlx::query("SELECT id, password_hash, status FROM users WHERE username = $1")
+            .bind(&input.username)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| unavailable())?;
+        let user = row.map(|row| {
+            (
+                row.get::<Uuid, _>("id"),
+                row.get::<String, _>("password_hash"),
+                row.get::<String, _>("status"),
+            )
+        });
+        let hash = user.as_ref().map(|(_, hash, _)| hash.clone());
+        let verified = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(&input.password, hash.as_deref())
+        })
+        .await
+        .map_err(|_| internal_error())?;
+        let Some((id, _, _)) = user.filter(|(_, _, status)| verified && status == "active") else {
+            return Ok(None);
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| internal_error())?
+            .as_secs();
+        let claims = Claims {
+            sub: id,
+            iat: now,
+            exp: now + ACCESS_TOKEN_SECONDS,
+        };
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .map_err(|_| internal_error())?;
+        Ok(Some(LoginResponse {
+            access_token: token,
+            token_type: "Bearer",
+            expires_in: ACCESS_TOKEN_SECONDS,
+        }))
+    }
+    .await;
+    match result {
+        Ok(Some(response)) => {
+            login_guard::finish_attempt(pool, attempt, "success").await?;
+            Ok(Json(response))
+        }
+        Ok(None) => {
+            login_guard::finish_attempt(pool, attempt, "failed").await?;
+            Err(unauthorized())
+        }
+        Err(error) => {
+            if login_guard::finish_attempt(pool, attempt, "error")
+                .await
+                .is_err()
+            {
+                tracing::warn!("failed to record login error");
+            }
+            Err(error)
+        }
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/me", params(

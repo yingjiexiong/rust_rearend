@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod file_logs;
 mod files;
+mod login_guard;
 mod object_files;
 mod router;
 mod state;
@@ -58,9 +59,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     tracing::info!(address = %listener.local_addr()?, "server listening");
     // 将路由交给 Axum；收到退出信号后进入优雅关闭流程。
-    axum::serve(listener, router::app(state, config.api_docs_enabled))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router::app(state, config.api_docs_enabled)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
 }
