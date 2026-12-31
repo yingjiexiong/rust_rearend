@@ -4,3 +4,4 @@ target
 .env.*
 !.env.example
 test_file/
+test_file/test_user.txt
