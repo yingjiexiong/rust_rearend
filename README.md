@@ -72,6 +72,13 @@ MinIO 的 endpoint、bucket、access key 和 secret key 必须一起配置；reg
 - `GET /api/v1/admin/users?status=active&limit=20&offset=0`：查询用户列表，返回角色和状态，不返回密码哈希。
 - `PATCH /api/v1/admin/users/<用户UUID>/status`：启用或禁用用户，Body 为 `{"status":"active"}` 或 `{"status":"disabled"}`；不能禁用当前管理员自身。
 - `POST /api/v1/admin/users/<用户UUID>/password`：重置密码，Body 为 `{"password":"至少12位新密码"}`。
+- `GET /api/v1/admin/users/<用户UUID>/permissions`：查询用户的目录读、写、删除权限。
+
+Dashboard 首页可调用 `GET /api/v1/admin/dashboard/summary`，返回用户总数和状态、近 24 小时登录与文件操作统计、最近用户、最近文件操作，以及 MinIO 状态。该接口只读且仅管理员可访问。
+
+## Refresh Token 和退出登录
+
+登录成功时会同时返回 15 分钟的 `access_token` 和 8 小时的 `refresh_token`。Refresh token 只以 SHA-256 哈希保存到数据库，不保存可直接使用的明文。使用 `POST /api/v1/auth/refresh`、Body `{"refresh_token":"..."}` 换取一组新的令牌；刷新会轮换并撤销旧 refresh token，旧 token 不能再次使用。使用 `POST /api/v1/auth/logout`、相同 Body 撤销当前 refresh token。禁用用户或管理员重置密码时，该用户的全部 refresh token 会立即撤销。迁移文件为 `202612290010_refresh_tokens.sql`；`202612290011_shorten_refresh_tokens.sql` 会收紧已经存在的未撤销 token。
 
 这些操作写入 `admin_user_operation_logs`，不记录密码。创建用户后，再使用已有的 `PUT /api/v1/file-permissions/<用户UUID>` 为其授予目录读取、上传或删除权限。用户管理迁移为 `202612290009_admin_user_audit.sql`。
 

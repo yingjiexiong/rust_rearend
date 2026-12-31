@@ -19,8 +19,8 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    admin_users, auth, error::ApiError, file_logs, files, login_guard, object_files,
-    state::AppState,
+    admin_dashboard, admin_users, auth, error::ApiError, file_logs, files, login_guard,
+    object_files, state::AppState,
 };
 
 // 每个外部依赖的检查最多等待 3 秒，避免健康检查长期占用请求。
@@ -115,11 +115,14 @@ async fn method_not_allowed() -> ApiError {
         ready,
         auth::login,
         auth::me,
+        auth::refresh,
+        auth::logout,
         login_guard::list,
         admin_users::create,
         admin_users::list,
         admin_users::status,
         admin_users::reset_password,
+        admin_dashboard::summary,
         file_logs::list,
         object_files::upload,
         object_files::list,
@@ -129,6 +132,7 @@ async fn method_not_allowed() -> ApiError {
         object_files::create_directory,
         object_files::delete_directory,
         object_files::grant,
+        object_files::list_permissions,
         files::download
     ),
     components(schemas(
@@ -137,6 +141,8 @@ async fn method_not_allowed() -> ApiError {
         auth::LoginRequest,
         auth::LoginResponse,
         auth::CurrentUser,
+        auth::RefreshRequest,
+        auth::LoginResponse,
         login_guard::LoginAuditEntry,
         login_guard::LoginAuditPage,
         admin_users::CreateUserRequest,
@@ -144,11 +150,17 @@ async fn method_not_allowed() -> ApiError {
         admin_users::ResetPasswordRequest,
         admin_users::ManagedUser,
         admin_users::UserPage,
+        admin_dashboard::DashboardUserStats,
+        admin_dashboard::DashboardActivityStats,
+        admin_dashboard::DashboardRecentUser,
+        admin_dashboard::DashboardRecentOperation,
+        admin_dashboard::DashboardSummary,
         file_logs::LogEntry,
         file_logs::LogPage,
         object_files::ObjectInfo,
         object_files::ObjectListing,
         object_files::GrantRequest,
+        object_files::PermissionInfo,
         object_files::DeleteRequest,
         object_files::MoveRequest,
         object_files::CreateDirectoryRequest,
@@ -167,6 +179,8 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route("/api/v1/ready", get(ready))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/me", get(auth::me))
+        .route("/api/v1/auth/refresh", post(auth::refresh))
+        .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/login-logs", get(login_guard::list))
         .route(
             "/api/v1/admin/users",
@@ -179,6 +193,10 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route(
             "/api/v1/admin/users/{id}/password",
             post(admin_users::reset_password),
+        )
+        .route(
+            "/api/v1/admin/dashboard/summary",
+            get(admin_dashboard::summary),
         )
         .route("/api/v1/file-operation-logs", get(file_logs::list))
         .route(
@@ -196,6 +214,10 @@ pub fn app(state: AppState, api_docs_enabled: bool) -> Router {
         .route(
             "/api/v1/file-permissions/{user_id}",
             axum::routing::put(object_files::grant),
+        )
+        .route(
+            "/api/v1/admin/users/{user_id}/permissions",
+            get(object_files::list_permissions),
         )
         .route("/api/v1/files/{id}/download", get(files::download));
     // 文档默认关闭；启用时静态资源已打包在程序中。

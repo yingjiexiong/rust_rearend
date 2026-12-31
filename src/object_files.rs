@@ -106,6 +106,13 @@ pub struct GrantRequest {
     can_delete: Option<bool>,
 }
 #[derive(Serialize, ToSchema)]
+pub struct PermissionInfo {
+    prefix: String,
+    can_read: bool,
+    can_write: bool,
+    can_delete: bool,
+}
+#[derive(Serialize, ToSchema)]
 pub struct ObjectInfo {
     key: String,
     filename: String,
@@ -563,6 +570,46 @@ pub async fn grant(
             .bind(user_id).bind(prefix).bind(input.can_read).bind(input.can_write).bind(can_delete).execute(pool).await.map_err(|_| unavailable())?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(get, path = "/api/v1/admin/users/{user_id}/permissions",
+    params(("Authorization" = String, Header), ("user_id" = Uuid, Path)),
+    responses((status = 200, description = "用户目录权限", body = [PermissionInfo]),
+              (status = 403, description = "需要管理员权限"), (status = 404, description = "用户不存在")))]
+pub async fn list_permissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<Vec<PermissionInfo>>, ApiError> {
+    let actor = auth::me(State(state.clone()), headers).await?.0;
+    if !actor.roles.iter().any(|role| role == "admin") {
+        return Err(forbidden());
+    }
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id=$1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| unavailable())?;
+    if !exists {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "USER_NOT_FOUND",
+            "User not found",
+        ));
+    }
+    let rows = sqlx::query("SELECT prefix, can_read, can_write, can_delete FROM file_permissions WHERE user_id=$1 ORDER BY prefix")
+        .bind(user_id).fetch_all(pool).await.map_err(|_| unavailable())?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| PermissionInfo {
+                prefix: row.get("prefix"),
+                can_read: row.get("can_read"),
+                can_write: row.get("can_write"),
+                can_delete: row.get("can_delete"),
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize, ToSchema)]

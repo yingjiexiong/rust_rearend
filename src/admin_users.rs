@@ -230,6 +230,9 @@ pub async fn status(
             "User not found",
         ));
     }
+    if input.status == "disabled" {
+        sqlx::query("UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,now()) WHERE user_id=$1 AND revoked_at IS NULL").bind(id).execute(pool).await.map_err(|_| unavailable())?;
+    }
     audit(
         pool,
         operator.id,
@@ -275,6 +278,7 @@ pub async fn reset_password(
             "User not found",
         ));
     }
+    sqlx::query("UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,now()) WHERE user_id=$1 AND revoked_at IS NULL").bind(id).execute(pool).await.map_err(|_| unavailable())?;
     audit(pool, operator.id, Some(id), "reset_password", "success").await;
     Ok(StatusCode::NO_CONTENT)
 }

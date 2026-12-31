@@ -17,7 +17,8 @@ use axum::{
 };
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -35,8 +36,14 @@ pub struct LoginRequest {
 #[derive(Serialize, ToSchema)]
 pub struct LoginResponse {
     access_token: String,
+    refresh_token: String,
     token_type: &'static str,
     expires_in: u64,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct RefreshRequest {
+    refresh_token: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -96,6 +103,34 @@ fn verify_password(password: &str, stored_hash: Option<&str>) -> bool {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok()
     })
+}
+
+fn token_hash(token: &str) -> Vec<u8> {
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+fn new_refresh_token() -> String {
+    Uuid::new_v4().to_string() + &Uuid::new_v4().to_string()
+}
+async fn save_refresh_token(pool: &PgPool, user_id: Uuid, token: &str) -> Result<(), ApiError> {
+    sqlx::query("INSERT INTO refresh_tokens (id,user_id,token_hash,expires_at) VALUES ($1,$2,$3,now()+interval '8 hours')")
+        .bind(Uuid::new_v4()).bind(user_id).bind(token_hash(token)).execute(pool).await.map_err(|_| unavailable())?;
+    Ok(())
+}
+fn access_token(secret: &str, user_id: Uuid) -> Result<String, ApiError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| internal_error())?
+        .as_secs();
+    encode(
+        &Header::new(Algorithm::HS256),
+        &Claims {
+            sub: user_id,
+            iat: now,
+            exp: now + ACCESS_TOKEN_SECONDS,
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|_| internal_error())
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/login", request_body = LoginRequest, responses(
@@ -163,23 +198,12 @@ pub async fn login(
         let Some((id, _, _)) = user.filter(|(_, _, status)| verified && status == "active") else {
             return Ok(None);
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| internal_error())?
-            .as_secs();
-        let claims = Claims {
-            sub: id,
-            iat: now,
-            exp: now + ACCESS_TOKEN_SECONDS,
-        };
-        let token = encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .map_err(|_| internal_error())?;
+        let token = access_token(secret, id)?;
+        let refresh_token = new_refresh_token();
+        save_refresh_token(pool, id, &refresh_token).await?;
         Ok(Some(LoginResponse {
             access_token: token,
+            refresh_token,
             token_type: "Bearer",
             expires_in: ACCESS_TOKEN_SECONDS,
         }))
@@ -204,6 +228,56 @@ pub async fn login(
             Err(error)
         }
     }
+}
+
+#[utoipa::path(post, path="/api/v1/auth/refresh", request_body=RefreshRequest, responses((status=200,body=LoginResponse),(status=401,description="Refresh token 无效或已撤销")))]
+pub async fn refresh(
+    State(state): State<AppState>,
+    Json(input): Json<RefreshRequest>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    let secret = state.jwt_secret.as_ref().ok_or_else(unavailable)?;
+    if input.refresh_token.len() > 256 {
+        return Err(unauthorized());
+    }
+    let mut tx = pool.begin().await.map_err(|_| unavailable())?;
+    let row=sqlx::query("SELECT r.id,r.user_id FROM refresh_tokens r JOIN users u ON u.id=r.user_id WHERE r.token_hash=$1 AND r.revoked_at IS NULL AND r.expires_at>now() AND u.status='active' FOR UPDATE")
+        .bind(token_hash(&input.refresh_token)).fetch_optional(&mut *tx).await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
+    let old: Uuid = row.get("id");
+    let user_id: Uuid = row.get("user_id");
+    sqlx::query("UPDATE refresh_tokens SET revoked_at=now() WHERE id=$1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
+    let new_token = new_refresh_token();
+    sqlx::query("INSERT INTO refresh_tokens (id,user_id,token_hash,expires_at) VALUES ($1,$2,$3,now()+interval '8 hours')").bind(Uuid::new_v4()).bind(user_id).bind(token_hash(&new_token)).execute(&mut *tx).await.map_err(|_|unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(Json(LoginResponse {
+        access_token: access_token(secret, user_id)?,
+        refresh_token: new_token,
+        token_type: "Bearer",
+        expires_in: ACCESS_TOKEN_SECONDS,
+    }))
+}
+
+#[utoipa::path(post, path="/api/v1/auth/logout", request_body=RefreshRequest, responses((status=204,description="退出成功")))]
+pub async fn logout(
+    State(state): State<AppState>,
+    Json(input): Json<RefreshRequest>,
+) -> Result<StatusCode, ApiError> {
+    let pool = state.database.as_ref().ok_or_else(unavailable)?;
+    if input.refresh_token.len() > 256 {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at=COALESCE(revoked_at,now()) WHERE token_hash=$1",
+    )
+    .bind(token_hash(&input.refresh_token))
+    .execute(pool)
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/me", params(
